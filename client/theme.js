@@ -42,7 +42,7 @@
   }
 
   if (window.__dshEndfieldTheme) return
-  window.__dshEndfieldTheme = { version: '1.7.3' }
+  window.__dshEndfieldTheme = { version: '1.7.4' }
 
   var doc = document
   var html = doc.documentElement
@@ -249,6 +249,9 @@
     crtStrength: 22,
     turnRail: true,
     conversation: true,
+    /* The soft halo under transcript text. It exists to lift text off the artwork; in the
+       light scheme it is much weaker, because the glass there already carries the contrast. */
+    textHalo: true,
     /* Which picture sits behind the transcript. 'field' keeps the per-mode default; 'day' forces
        the snow field in both modes; 'contour' is the generated topographic pattern, which is the
        option for anyone who cannot have character art on screen at work; 'none' is flat. A
@@ -270,6 +273,10 @@
     warnLength: 2.5,
     pollSeconds: 60,
     gaugeSpan: 4,
+    /* The price-period readout under the gauge, and whether today counts as a Chinese public
+       holiday (which the published schedule treats as off-peak all day). */
+    peakInfo: true,
+    holidayToday: false,
   }
 
   var stored = null
@@ -317,6 +324,7 @@
       'data-ef-rail': setting('turnRail'),
       'data-ef-balance': setting('balance'),
       'data-ef-power-fold': setting('powerCollapsed') ? null : 'off',
+      'data-ef-halo': setting('textHalo') ? 'on' : null,
     }
     for (var attr in flags) {
       if (flags[attr]) html.removeAttribute(attr)
@@ -327,6 +335,9 @@
     strength = Math.min(60, Math.max(0, strength))
     html.style.setProperty('--ef-crt-alpha', String(strength / 100))
     applyBackdrop()
+    // The period readout follows its own switch, so it is restarted here rather than left running
+    // after 价格时段 was turned off.
+    startPriceTimer()
     // Every control's change handler ends up here, so this is the one place that has to keep the
     // dependency greying in step with the values. A no-op until the panel exists.
     syncSettingGates()
@@ -346,6 +357,9 @@
     var body = doc.body
     if (body === null) return
     var choice = String(setting('backdrop') || 'field')
+    // Expose the choice as an attribute so the stylesheet can tint per backdrop (the contour
+    // strokes need darkening on the light base, which a filter can do and CSS alone cannot see).
+    html.setAttribute('data-ef-backdrop', choice.indexOf('custom:') === 0 ? 'custom' : choice)
     if (choice === 'field') {
       body.style.removeProperty('--ef-art')
       return
@@ -416,6 +430,119 @@
       select.appendChild(custom)
     }
     select.value = current
+  }
+
+  /* -------------------------------------------------------- price periods */
+
+  /**
+   * Peak / off-peak pricing, and how long until it flips.
+   *
+   * The published schedule: peak hours are 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday,
+   * excluding Chinese public holidays; every other hour is off-peak at half the price. Two
+   * windows rather than one is what makes the countdown worth computing instead of hard-coding:
+   * 04:00-06:00 UTC is off-peak between two peak blocks, so at 04:30 the answer is "two hours to
+   * the next peak", not "off until 10:00". Everything below is derived from the schedule.
+   *
+   * Holidays are a switch, not a calendar. The official list changes every year and a stale table
+   * would be wrong in the one direction that matters - it would call a holiday a peak day.
+   */
+  var PEAK_UTC_MINUTES = [[60, 240], [360, 600]]
+  var PRICE_PEAK = 1.2
+  var PRICE_OFFPEAK = 0.6
+
+  function isWeekdayUtc(date) {
+    var day = date.getUTCDay()
+    return day !== 0 && day !== 6
+  }
+
+  function peakStateAt(date) {
+    if (setting('holidayToday')) return 'offpeak'
+    if (!isWeekdayUtc(date)) return 'offpeak'
+    var minutes = date.getUTCHours() * 60 + date.getUTCMinutes()
+    for (var i = 0; i < PEAK_UTC_MINUTES.length; i++) {
+      if (minutes >= PEAK_UTC_MINUTES[i][0] && minutes < PEAK_UTC_MINUTES[i][1]) return 'peak'
+    }
+    return 'offpeak'
+  }
+
+  /** The next instant at which peakStateAt() changes. */
+  function nextTransition(from) {
+    var midnight = Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate())
+    for (var d = 0; d <= 9; d++) {
+      for (var i = 0; i < PEAK_UTC_MINUTES.length; i++) {
+        for (var edge = 0; edge < 2; edge++) {
+          var at = new Date(midnight + d * 86400000 + PEAK_UTC_MINUTES[i][edge] * 60000)
+          if (at.getTime() <= from.getTime()) continue
+          if (peakStateAt(new Date(at.getTime() - 60000)) !== peakStateAt(at)) return at
+        }
+      }
+    }
+    return null
+  }
+
+  function pad2(value) {
+    return value < 10 ? '0' + value : String(value)
+  }
+
+  /** hh:mm:ss, with a day count in front once the wait is long (a weekend is 63 hours). */
+  function formatRemaining(ms) {
+    var total = Math.max(0, Math.floor(ms / 1000))
+    var days = Math.floor(total / 86400)
+    var hours = Math.floor((total % 86400) / 3600)
+    var minutes = Math.floor((total % 3600) / 60)
+    var clock = pad2(hours) + ':' + pad2(minutes) + ':' + pad2(total % 60)
+    return days > 0 ? days + ' 天 ' + clock : clock
+  }
+
+  function drawPricePeriod() {
+    var panel = balanceElement
+    if (panel === null || panel.parentNode === null) return
+    var block = panel.querySelector('.ef-power__peak')
+    if (block === null) return
+    if (!setting('peakInfo')) {
+      block.setAttribute('hidden', '')
+      return
+    }
+    block.removeAttribute('hidden')
+    var now = new Date()
+    var state = peakStateAt(now)
+    var next = nextTransition(now)
+    var stateEl = block.querySelector('.ef-power__peakState')
+    var timerEl = block.querySelector('.ef-power__peakTimer')
+    var targetEl = block.querySelector('.ef-power__peakTarget')
+    var pricesEl = block.querySelector('.ef-power__peakPrices')
+    if (stateEl !== null) {
+      stateEl.textContent = state === 'peak' ? '峰价 · PEAK' : '谷价 · OFF-PEAK'
+      stateEl.setAttribute('data-state', state)
+    }
+    if (targetEl !== null) targetEl.textContent = state === 'peak' ? '距谷价' : '距峰价'
+    if (timerEl !== null) {
+      timerEl.textContent = next === null ? '——' : formatRemaining(next.getTime() - now.getTime())
+    }
+    if (pricesEl !== null) {
+      // The /M rides on each number instead of floating at the end of the line, so it reads as
+      // "per million" for that price rather than as a stray suffix.
+      pricesEl.textContent =
+        '峰 $' + PRICE_PEAK.toFixed(2) + '/M · 谷 $' + PRICE_OFFPEAK.toFixed(2) + '/M'
+    }
+  }
+
+  var priceTimer = null
+
+  function startPriceTimer() {
+    if (priceTimer !== null) {
+      window.clearInterval(priceTimer)
+      priceTimer = null
+    }
+    if (!setting('peakInfo')) return
+    drawPricePeriod()
+    priceTimer = window.setInterval(drawPricePeriod, 1000)
+  }
+
+  function stopPriceTimer() {
+    if (priceTimer === null) return
+    window.clearInterval(priceTimer)
+    priceTimer = null
   }
 
   /* ------------------------------------------------------- panel placement */
@@ -847,6 +974,8 @@
       if (balanceElement !== null && balanceElement.parentNode !== null) {
         balanceElement.parentNode.removeChild(balanceElement)
       }
+      // No panel means no place to draw the period, so the ticker goes with it.
+      stopPriceTimer()
       return
     }
     if (balanceElement !== null && balanceElement.parentNode !== null) return
@@ -863,8 +992,16 @@
       '<b class="ef-power__ticks"></b></div>' +
       '<div class="ef-power__foot"><b class="ef-power__figure">——</b>' +
       '<i class="ef-power__caption">NO SIGNAL</i></div>' +
-      '<div class="ef-power__spend" hidden></div>'
+      '<div class="ef-power__spend" hidden></div>' +
+      '<div class="ef-power__peak" hidden>' +
+      '<div class="ef-power__peakLine"><i class="ef-power__peakState"></i>' +
+      '<span class="ef-power__peakRight">' +
+      '<span class="ef-power__peakTarget ef-power__peakLabel">距峰价</span>' +
+      '<b class="ef-power__peakTimer">——</b></span></div>' +
+      '<div class="ef-power__peakLine"><span class="ef-power__peakPrices"></span>' +
+      '<span class="ef-power__peakUnit">tokens</span></div></div>'
     sidebar.appendChild(balanceElement)
+    startPriceTimer()
     var head = balanceElement.querySelector('.ef-power__head')
     var toggle = function () {
       var next = Object.assign({}, stored || {}, {})
@@ -1151,6 +1288,9 @@
     warnLength: 'warnClip',
     warnDays: 'balance',
     gaugeSpan: 'warnAt',
+    peakInfo: 'balance',
+    holidayToday: 'peakInfo',
+    textHalo: 'conversation',
   }
 
   /**
@@ -1628,6 +1768,7 @@
       ['turnRail', 'toggle', '轮次索引', '对话左侧的轮次号'],
       ['conversation', 'toggle', '对话区背景', '有对话内容时的主视觉'],
       ['backdrop', 'select', '对话区底图', '内置 / 等高线 / 自备图片（~/.dsh/endfield-backdrops）'],
+      ['textHalo', 'toggle', '字体柔光', '给正文加一层柔光底衬；浅色下更淡，关掉即无'],
       ['balance', 'toggle', '侧栏电力储备', '把账户余额画成电量计'],
       ['pollSeconds', 'number', '余额刷新间隔', '最小 15 秒'],
       ['warnVoice', 'toggle', '余额语音播报', '低于阈值 / 耗尽时播报'],
@@ -1637,6 +1778,8 @@
       ['warnAt', 'number', '预警阈值', '余额低于它播报一次'],
       ['warnDays', 'number', '余额可用天数', '0 = 关闭；按最近一周的消耗速度折算'],
       ['gaugeSpan', 'range', '电量计满量程', '阈值 × 这个倍数 = 满格'],
+      ['peakInfo', 'toggle', '价格时段', '峰价 / 谷价与切换倒计时'],
+      ['holidayToday', 'toggle', '今天按节假日算', '法定节假日全天谷价'],
     ]
 
     /* The four renditions offered for 播报版本. Values are what `warnClip` stores; the labels say
