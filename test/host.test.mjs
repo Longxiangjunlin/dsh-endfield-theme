@@ -25,6 +25,10 @@ const { default: plugin, stripSelfFromProfile } = await import(
   pathToFileURL(join(packageDir, 'lib/index.js')).href
 )
 
+const { parsePricingHtml, resetPricingCache } = await import(
+  pathToFileURL(join(packageDir, 'lib/pricing.js')).href
+)
+
 const rows = []
 const routes = []
 const taps = []
@@ -117,17 +121,15 @@ const ctx = {
 const call = (path, { method = 'GET', headers = {} } = {}) => {
   const route = routes.find((candidate) => path.startsWith(candidate.path))
   assert.ok(route !== undefined, `no route for ${path}`)
-  let status = null
-  let body = Buffer.alloc(0)
-  let responseHeaders = null
+  const result = { status: null, body: Buffer.alloc(0), headers: null }
   const response = {
     writeHead(code, hdrs) {
-      status = code
-      responseHeaders = hdrs ?? null
+      result.status = code
+      result.headers = hdrs ?? null
     },
     end(payload) {
-      if (Buffer.isBuffer(payload)) body = payload
-      else if (typeof payload === 'string') body = Buffer.from(payload, 'utf8')
+      if (Buffer.isBuffer(payload)) result.body = payload
+      else if (typeof payload === 'string') result.body = Buffer.from(payload, 'utf8')
     },
   }
   route.handler({
@@ -135,7 +137,22 @@ const call = (path, { method = 'GET', headers = {} } = {}) => {
     url: path,
     headers: { host: 'dsh.test', 'sec-fetch-site': 'same-origin', ...headers },
   }, response)
-  return { status, body, headers: responseHeaders }
+  return result
+}
+
+/**
+ * The same call, for handlers that answer asynchronously.
+ *
+ * `/pricing` reads a remote document, so its handler returns before the response is written.
+ * Poll the result object instead of guessing a delay; the cap keeps a hung handler a failure
+ * rather than a hang.
+ */
+const callAsync = async (path, options) => {
+  const result = call(path, options)
+  for (let attempt = 0; attempt < 100 && result.status === null; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  return result
 }
 
 injectCallback(ctx)
@@ -291,6 +308,94 @@ assert.equal(call('/dsh-endfield/backdrop/%2e%2e%2fpackage.json').status, 404, '
 // A bare encoded `..` is normalised away by the URL parser before the handler ever sees it, so this
 // one answers with the prefix redirect rather than a 404. What matters is that no file is served.
 assert.notEqual(call('/dsh-endfield/backdrop/%2e%2e').status, 200, 'dot-dot never serves a file')
+
+// --- pricing --------------------------------------------------------------
+//
+// The sidebar's price line is read from the official docs table, in CNY, so what has to be
+// proven is that the parser understands the table the docs actually serve: a header row whose
+// first model cell carries a footnote marker, then 空闲/高峰 rows where the meter label appears
+// only on the first row of each pair (the second one is a rowspan continuation).
+const PRICING_FIXTURE = `<table style="text-align:center">
+<tr>
+<td colspan="3">模型</td>
+<td>deepseek-flash<sup>(1)</sup></td>
+<td>deepseek-v4-pro</td>
+</tr>
+<tr>
+<td rowspan="6">价格<sup>(2)</sup></td>
+<td rowspan="2">百万tokens输入<br>（缓存命中）</td>
+<td>空闲时段</td>
+<td>0.02元</td>
+<td>0.15元</td>
+</tr>
+<tr>
+<td>高峰时段</td>
+<td>0.04元</td>
+<td>0.30元</td>
+</tr>
+<tr>
+<td rowspan="2">百万tokens输入<br>（缓存未命中）</td>
+<td>空闲时段</td>
+<td>1元</td>
+<td>4.5元</td>
+</tr>
+<tr>
+<td>高峰时段</td>
+<td>2元</td>
+<td>9.0元</td>
+</tr>
+<tr>
+<td rowspan="2">百万tokens输出</td>
+<td>空闲时段</td>
+<td>4元</td>
+<td>13.5元</td>
+</tr>
+<tr>
+<td>高峰时段</td>
+<td>8元</td>
+<td>27.0元</td>
+</tr>
+</table>`
+
+const parsed = parsePricingHtml(PRICING_FIXTURE)
+assert.equal(parsed.currency, 'CNY')
+assert.equal(parsed.symbol, '¥')
+assert.deepEqual(parsed.order, ['deepseek-flash', 'deepseek-v4-pro'])
+assert.deepEqual(parsed.models['deepseek-flash'], {
+  inputCacheHit: { offpeak: 0.02, peak: 0.04 },
+  inputCacheMiss: { offpeak: 1, peak: 2 },
+  output: { offpeak: 4, peak: 8 },
+})
+assert.deepEqual(parsed.models['deepseek-v4-pro'].output, { offpeak: 13.5, peak: 27 })
+
+// A redesigned page must throw rather than hand the browser NaN: the route turns that into the
+// captured table instead of a price line full of blanks.
+assert.throws(() => parsePricingHtml(''), /empty/)
+assert.throws(() => parsePricingHtml('<table><tr><td>模型</td></tr></table>'), /not found/)
+
+// The route runs the same reader, so stub fetch rather than the network.
+const realFetch = globalThis.fetch
+globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => PRICING_FIXTURE })
+resetPricingCache()
+const pricing = await callAsync('/dsh-endfield/pricing')
+assert.equal(pricing.status, 200, 'pricing route answers even when the docs are far away')
+assert.equal(pricing.headers['content-type'], 'application/json; charset=utf-8')
+const pricingPayload = JSON.parse(pricing.body.toString('utf8'))
+assert.equal(pricingPayload.ok, true)
+assert.equal(pricingPayload.models['deepseek-flash'].output.peak, 8)
+
+// An unreachable page still answers 200 with the captured CNY figures: the panel keeps a price
+// line instead of blanking out, and the currency never falls back to dollars.
+globalThis.fetch = async () => {
+  throw new Error('offline')
+}
+resetPricingCache()
+const offlinePricing = JSON.parse((await callAsync('/dsh-endfield/pricing')).body.toString('utf8'))
+assert.equal(offlinePricing.ok, false)
+assert.equal(offlinePricing.currency, 'CNY')
+assert.equal(offlinePricing.models['deepseek-flash'].output.offpeak, 4)
+globalThis.fetch = realFetch
+resetPricingCache()
 
 // --- teardown -------------------------------------------------------------
 for (const cleanup of effectCleanups) cleanup()

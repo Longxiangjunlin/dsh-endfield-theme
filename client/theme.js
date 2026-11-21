@@ -447,8 +447,21 @@
    * would be wrong in the one direction that matters - it would call a holiday a peak day.
    */
   var PEAK_UTC_MINUTES = [[60, 240], [360, 600]]
-  var PRICE_PEAK = 1.2
-  var PRICE_OFFPEAK = 0.6
+
+  /**
+   * The two prices, as the official docs publish them, in CNY.
+   *
+   * The numbers are read, not baked in: `/dsh-endfield/pricing` fetches the published price
+   * table and the browser half draws whatever comes back. Nothing is converted from dollars -
+   * the table is already in 元, and the reserve above this line is in 元 too. The fallback pair
+   * is the same table's values for `deepseek-flash` output tokens, used until the first read
+   * lands and whenever the machine is offline.
+   */
+  var PRICE_FALLBACK = { peak: 8, offpeak: 4 }
+  var priceNow = { peak: PRICE_FALLBACK.peak, offpeak: PRICE_FALLBACK.offpeak }
+  var priceLive = false
+  var priceReadAt = 0
+  var PRICE_TTL_MS = 10 * 60 * 1000
 
   function isWeekdayUtc(date) {
     var day = date.getUTCDay()
@@ -494,6 +507,60 @@
     return days > 0 ? days + ' 天 ' + clock : clock
   }
 
+  /** CNY without trailing zeros: ¥8, ¥4.5, ¥0.02 - 260px of sidebar has no room for ".00". */
+  function formatCny(value) {
+    return String(Math.round(value * 100) / 100)
+  }
+
+  /**
+   * The output-token prices out of the pricing payload.
+   *
+   * Output is what this line has always shown, and `deepseek-flash` is the profile's default
+   * model; any other table shape still yields a pair rather than blanks.
+   */
+  function pricesFromPayload(payload) {
+    if (payload === null || typeof payload !== 'object') return null
+    var models = payload.models
+    if (models === null || typeof models !== 'object') return null
+    var model = models['deepseek-flash']
+    if (model === undefined || model === null) {
+      for (var key in models) {
+        model = models[key]
+        break
+      }
+    }
+    if (model === null || typeof model !== 'object') return null
+    var output = model.output
+    if (output === null || typeof output !== 'object') return null
+    var peak = Number(output.peak)
+    var offpeak = Number(output.offpeak)
+    if (!isFinite(peak) || !isFinite(offpeak)) return null
+    return { peak: peak, offpeak: offpeak }
+  }
+
+  /** Re-read the official table, at most once per PRICE_TTL_MS. */
+  function refreshPricing() {
+    priceReadAt = Date.now()
+    var request
+    try {
+      request = window.fetch(ROOT + '/pricing', { credentials: 'same-origin' })
+    } catch (err) {
+      return
+    }
+    request
+      .then(function (response) {
+        return response.ok ? response.json() : null
+      })
+      .then(function (payload) {
+        var next = pricesFromPayload(payload)
+        if (next === null) return
+        priceNow = next
+        priceLive = payload.ok === true
+        drawPricePeriod()
+      })
+      .catch(function () {})
+  }
+
   function drawPricePeriod() {
     var panel = balanceElement
     if (panel === null || panel.parentNode === null) return
@@ -507,6 +574,9 @@
     var now = new Date()
     var state = peakStateAt(now)
     var next = nextTransition(now)
+    // The docs are read on a slow clock of their own: the first tick after mount fetches, then
+    // once per PRICE_TTL_MS, whatever this panel's own redraw rate happens to be.
+    if (priceReadAt === 0 || now.getTime() - priceReadAt > PRICE_TTL_MS) refreshPricing()
     var stateEl = block.querySelector('.ef-power__peakState')
     var timerEl = block.querySelector('.ef-power__peakTimer')
     var targetEl = block.querySelector('.ef-power__peakTarget')
@@ -521,9 +591,13 @@
     }
     if (pricesEl !== null) {
       // The /M rides on each number instead of floating at the end of the line, so it reads as
-      // "per million" for that price rather than as a stray suffix.
+      // "per million" for that price rather than as a stray suffix. 元 rather than $: the
+      // official table is published in CNY and the reserve above is drawn in the same unit.
       pricesEl.textContent =
-        '峰 $' + PRICE_PEAK.toFixed(2) + '/M · 谷 $' + PRICE_OFFPEAK.toFixed(2) + '/M'
+        '峰 ¥' + formatCny(priceNow.peak) + '/M · 谷 ¥' + formatCny(priceNow.offpeak) + '/M'
+      pricesEl.title = priceLive
+        ? '官方定价页同步 · deepseek-flash 输出价（人民币 / 百万 tokens）'
+        : '读不到官方定价页，显示内置的 deepseek-flash 输出价'
     }
   }
 
@@ -1778,7 +1852,7 @@
       ['warnAt', 'number', '预警阈值', '余额低于它播报一次'],
       ['warnDays', 'number', '余额可用天数', '0 = 关闭；按最近一周的消耗速度折算'],
       ['gaugeSpan', 'range', '电量计满量程', '阈值 × 这个倍数 = 满格'],
-      ['peakInfo', 'toggle', '价格时段', '峰价 / 谷价与切换倒计时'],
+      ['peakInfo', 'toggle', '价格时段', '峰价 / 谷价（人民币，读官方定价页）与切换倒计时'],
       ['holidayToday', 'toggle', '今天按节假日算', '法定节假日全天谷价'],
     ]
 
