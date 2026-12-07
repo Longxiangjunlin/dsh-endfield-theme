@@ -1,6 +1,6 @@
 # 终末地主题 for DeepSeek Harness
 
-[![npm](https://img.shields.io/npm/v/dsh-endfield-theme)](https://www.npmjs.com/package/dsh-endfield-theme)
+[![GitHub package.json version](https://img.shields.io/github/package-json/v/Longxiangjunlin/dsh-endfield-theme)](https://github.com/Longxiangjunlin/dsh-endfield-theme)
 [![license](https://img.shields.io/badge/license-MIT%20%2B%20asset%20exclusion-blue)](LICENSE)
 
 《明日方舟：终末地》风格的 DSH 客户端主题：炭黑 + 警戒黄工业 HUD、开机开屏动画、可选的对话区底图，
@@ -36,16 +36,16 @@ npm 包名    dsh-endfield-theme
 
 ## 安装
 
-**从 npm（推荐）** —— 走 registry，不需要 Git，国内可直连（npmmirror 已同步）：
-
-```sh
-dsh plugin --profile desktop add dsh-endfield-theme
-```
-
-**从 GitHub** —— 等价，但需要能连上 github.com：
+**从 GitHub（推荐）** —— 直接取仓库的最新提交，装到的就是最新版：
 
 ```sh
 dsh plugin --profile desktop add github:Longxiangjunlin/dsh-endfield-theme
+```
+
+**从 npm** —— 不需要 Git，但**版本可能滞后于仓库**（发布依赖作者账号，目前 npm 上停在 1.7.3）：
+
+```sh
+dsh plugin --profile desktop add dsh-endfield-theme
 ```
 
 **本地改代码**用 link 装，之后改 `client/` 下的文件刷新页面即生效：
@@ -59,12 +59,12 @@ dsh plugin --profile desktop add link:<本仓库绝对路径>
 
 ### 升级
 
-客户端插件**不支持自动更新**。两条路：
+客户端插件**不支持自动更新**。
 
-1. **市场更新**：设置 → 插件 → 已安装 → 更新。它会自己从 npm 的 `latest` 取版本、按具名版本安装，
-   并带上 `--config.minimum-release-age=0`，所以**能绕过 pnpm 的 24 小时新包冷静期**。
-2. **先卸再装**：按包名重装会受冷静期影响——发布不足 24 小时的版本 pnpm 不会选，它会退回上一个
-   通过冷静期的版本。
+- **GitHub 安装**：先卸再装（`remove` 后重新 `add github:...`），会拿到仓库的最新提交。
+- **npm 安装**：设置 → 插件 → 已安装 → 更新，它会从 npm 的 `latest` 取版本并按具名版本安装，
+  带上 `--config.minimum-release-age=0`，**能绕过 pnpm 的 24 小时新包冷静期**；但前提是 npm 上
+  确实有新版本——见上面的滞后说明。
 
 ### 卸载
 
